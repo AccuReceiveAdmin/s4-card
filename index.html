@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
 <meta name="robots" content="noindex, nofollow" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'" />
 <meta name="theme-color" content="#090d16" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -54,7 +55,17 @@ async function hmacSha256(keyBytes, dataBytes) {
   const sig = await crypto.subtle.sign('HMAC', k, dataBytes);
   return new Uint8Array(sig);
 }
-async function decryptPayload(payload, keyStr) {
+class KeyError extends Error {}
+
+function constantTimeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+// v1 (legacy): SHA-256 key hash + HMAC-SHA256 CTR stream, encrypt-then-MAC.
+async function decryptV1(payload, keyStr) {
   const enc = new TextEncoder();
   const keyHash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(keyStr)));
   const nonce = b64ToBytes(payload.nonce);
@@ -62,8 +73,8 @@ async function decryptPayload(payload, keyStr) {
   const encKey = await hmacSha256(keyHash, concatBytes(enc.encode('enc|'), nonce));
   const macKey = await hmacSha256(keyHash, concatBytes(enc.encode('mac|'), nonce));
   const tagBytes = await hmacSha256(macKey, concatBytes(nonce, ct));
-  if (bytesToHex(tagBytes) !== payload.tag) {
-    throw new Error('Invalid capability key');
+  if (!constantTimeEqual(bytesToHex(tagBytes), String(payload.tag || ''))) {
+    throw new KeyError('Invalid capability key');
   }
   const out = new Uint8Array(ct.length);
   const blocks = Math.ceil(ct.length / 32);
@@ -73,11 +84,31 @@ async function decryptPayload(payload, keyStr) {
     const ks = await hmacSha256(encKey, concatBytes(nonce, ctr));
     const start = blk * 32;
     const end = Math.min(start + 32, ct.length);
-    for (let i = start; i < end; i++) {
-      out[i] = ct[i] ^ ks[i - start];
-    }
+    for (let i = start; i < end; i++) out[i] = ct[i] ^ ks[i - start];
   }
   return new TextDecoder().decode(out);
+}
+
+// v2: PBKDF2-SHA256 (payload.salt, payload.iter) -> AES-256-GCM (payload.nonce, ct incl. tag).
+async function decryptV2(payload, keyStr) {
+  const enc = new TextEncoder();
+  const base = await crypto.subtle.importKey('raw', enc.encode(keyStr), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: b64ToBytes(payload.salt), iterations: payload.iter },
+    base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  let plain;
+  try {
+    plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBytes(payload.nonce) }, key, b64ToBytes(payload.ct));
+  } catch (e) {
+    throw new KeyError('Invalid capability key');
+  }
+  return new TextDecoder().decode(plain);
+}
+
+async function decryptPayload(payload, keyStr) {
+  if (payload.v === 1) return decryptV1(payload, keyStr);
+  if (payload.v === 2) return decryptV2(payload, keyStr);
+  throw new Error('Unsupported payload version: ' + payload.v);
 }
 
 async function boot() {
@@ -94,14 +125,18 @@ async function boot() {
   }
   try {
     const resp = await fetch('payload.enc.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!resp.ok) throw new Error('Fetch failed (HTTP ' + resp.status + ')');
     const payload = await resp.json();
     const htmlDoc = await decryptPayload(payload, activeKey);
     document.open();
     document.write(htmlDoc);
     document.close();
   } catch (err) {
-    localStorage.removeItem(KEY_STORE);
-    document.getElementById('status-msg').textContent = 'Could not unlock with stored key (' + err.message + '). Tap the link in your latest email card or paste key:';
+    const bad = err instanceof KeyError;
+    if (bad) localStorage.removeItem(KEY_STORE); // keep the key on network/parse errors
+    document.getElementById('status-msg').textContent = bad
+      ? 'Could not unlock with stored key (' + err.message + '). Tap the link in your latest email card or paste key:'
+      : 'Could not load the card (' + err.message + '). Check your connection and reload. Your saved key was kept.';
     document.getElementById('manual-form').style.display = 'block';
   }
 }
